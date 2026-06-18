@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -10,6 +11,8 @@ from numpy import typing as npt
 
 from vicinity import Metric
 from vicinity.datatypes import Backend, QueryResult
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -28,7 +31,15 @@ class BaseArgs:
         """Load the arguments from a file."""
         with open(file) as f:
             data = json.load(f)
-            data["metric"] = Metric.from_string(data["metric"])
+            if "metric" not in data:
+                logger.warning(
+                    "metric field missing in %s, falling back to COSINE",
+                    str(file),
+                    extra={"file": str(file), "fallback_metric": "cosine"},
+                )
+                data["metric"] = Metric.COSINE
+            else:
+                data["metric"] = Metric.from_string(data["metric"])
             return cls(**data)
 
     def dict(self) -> dict[str, Any]:

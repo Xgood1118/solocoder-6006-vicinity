@@ -2,6 +2,7 @@ from importlib.util import find_spec
 
 from vicinity.backends.base import AbstractBackend
 from vicinity.backends.basic import BasicBackend, BasicVectorStore
+from vicinity.backends.bm25 import BM25Backend
 from vicinity.datatypes import Backend
 
 
@@ -62,5 +63,8 @@ def get_backend_class(backend: Backend | str) -> type[AbstractBackend]:
 
         return VoyagerBackend
 
+    elif backend == Backend.BM25:
+        return BM25Backend
 
-__all__ = ["get_backend_class", "AbstractBackend", "BasicVectorStore"]
+
+__all__ = ["get_backend_class", "AbstractBackend", "BasicVectorStore", "BM25Backend"]

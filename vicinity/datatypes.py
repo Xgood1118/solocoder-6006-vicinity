@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 from enum import Enum
 from pathlib import Path
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from numpy import typing as npt
 
@@ -11,10 +11,19 @@ PathLike = str | Path
 Matrix = npt.NDArray | list[npt.NDArray]
 SimilarityItem = list[tuple[T, float]]
 SimilarityResult = list[list[tuple[T, float]]]
-# Tuple of (indices, distances)
 SingleQueryResult = tuple[npt.NDArray, npt.NDArray]
 QueryResult = list[SingleQueryResult]
 Tokens = Iterable[str]
+
+
+class HybridResultItem(NamedTuple):
+    item: object
+    score: float
+    dense_score: float | None
+    sparse_score: float | None
+
+
+HybridSimilarityResult = list[list[HybridResultItem]]
 
 
 class Backend(str, Enum):
@@ -25,3 +34,4 @@ class Backend(str, Enum):
     FAISS = "faiss"
     USEARCH = "usearch"
     VOYAGER = "voyager"
+    BM25 = "bm25"

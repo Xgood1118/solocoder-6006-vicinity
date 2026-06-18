@@ -15,9 +15,13 @@ from orjson import JSONEncodeError
 
 from vicinity import Metric
 from vicinity.backends import AbstractBackend, BasicBackend, BasicVectorStore, get_backend_class
-from vicinity.datatypes import Backend, PathLike, SimilarityResult, T
+from vicinity.datatypes import Backend, HybridResultItem, HybridSimilarityResult, PathLike, SimilarityResult, T
 
 logger = logging.getLogger(__name__)
+
+
+class ConsistencyError(Exception):
+    """Raised when a consistency check fails before pushing to Hub."""
 
 
 class Vicinity(Generic[T]):
@@ -164,6 +168,88 @@ class Vicinity(Generic[T]):
 
         return out
 
+    def _merge_hybrid_row(
+        self,
+        dense_row: list[tuple[T, float]],
+        sparse_row: list[tuple[T, float]],
+        dense_weight: float,
+        sparse_weight: float,
+        k: int,
+    ) -> list[HybridResultItem]:
+        """Merge a single dense and sparse result row with weighted scoring and deduplication."""
+        merged: dict[T, tuple[float, float | None, float | None]] = {}
+        for item, score in dense_row:
+            merged[item] = (dense_weight * score, score, None)
+        for item, score in sparse_row:
+            if item in merged:
+                prev_combined, prev_dense, _ = merged[item]
+                merged[item] = (prev_combined + sparse_weight * score, prev_dense, score)
+            else:
+                merged[item] = (sparse_weight * score, None, score)
+        ranked = sorted(merged.items(), key=lambda x: x[1][0])[:k]
+        return [
+            HybridResultItem(item=item, score=combined, dense_score=ds, sparse_score=ss)
+            for item, (combined, ds, ss) in ranked
+        ]
+
+    def query_hybrid(
+        self,
+        vectors: npt.NDArray | None = None,
+        sparse_results: SimilarityResult[T] | None = None,
+        dense_weight: float = 1.0,
+        sparse_weight: float = 1.0,
+        k: int = 10,
+    ) -> HybridSimilarityResult:
+        """
+        Perform hybrid retrieval combining dense vector and sparse keyword results.
+
+        When both dense and sparse results are provided, merges them by weighted score
+        and deduplicates. When only one path is provided, degenerates gracefully.
+
+        :param vectors: Dense query vectors. If None, only sparse results are used.
+        :param sparse_results: Pre-computed sparse keyword results. If None, only dense results are used.
+        :param dense_weight: Weight for dense scores. Does not need to sum to 1 with sparse_weight.
+        :param sparse_weight: Weight for sparse scores. Does not need to sum to 1 with dense_weight.
+        :param k: Number of top results to return after merging.
+        :return: A list of HybridResultItem lists, each containing (item, combined_score, dense_score, sparse_score).
+        :raises ValueError: If neither vectors nor sparse_results are provided.
+        """
+        if vectors is None and sparse_results is None:
+            raise ValueError("At least one of vectors or sparse_results must be provided.")
+
+        dense_results: SimilarityResult[T] | None = None
+        if vectors is not None:
+            vectors_arr = np.asarray(vectors)
+            if np.ndim(vectors_arr) == 1:
+                vectors_arr = vectors_arr[None, :]
+            dense_results = self.query(vectors_arr, k=k)
+
+        if dense_results is None and sparse_results is not None:
+            return [
+                [HybridResultItem(item=item, score=score, dense_score=None, sparse_score=score) for item, score in row]
+                for row in sparse_results
+            ]
+
+        if sparse_results is None and dense_results is not None:
+            return [
+                [HybridResultItem(item=item, score=score, dense_score=score, sparse_score=None) for item, score in row]
+                for row in dense_results
+            ]
+
+        assert dense_results is not None
+        assert sparse_results is not None
+
+        if len(dense_results) != len(sparse_results):
+            raise ValueError(
+                f"Dense and sparse result counts mismatch: {len(dense_results)} != {len(sparse_results)}"
+            )
+
+        out: HybridSimilarityResult = []
+        for dense_row, sparse_row in zip(dense_results, sparse_results):
+            out.append(self._merge_hybrid_row(dense_row, sparse_row, dense_weight, sparse_weight, k))
+
+        return out
+
     def save(
         self,
         folder: PathLike,
@@ -292,11 +378,28 @@ class Vicinity(Generic[T]):
         """
         Push the Vicinity instance to the Hugging Face Hub.
 
+        Performs a local consistency self-check before uploading. If the vector count
+        does not match the items count, the upload is refused.
+
         :param repo_id: The repository ID on the Hugging Face Hub
         :param token: Optional authentication token for private repositories
         :param private: Whether to create a private repository
         :param **kwargs: Additional arguments passed to Dataset.push_to_hub()
+        :raises ConsistencyError: If vector count and items count do not match.
         """
+        backend_len = len(self.backend)
+        items_len = len(self.items)
+        if backend_len != items_len:
+            raise ConsistencyError(
+                f"Consistency check failed: backend has {backend_len} vectors but there are {items_len} items. "
+                f"Refusing to push to Hub to avoid incomplete repository."
+            )
+        if self.vector_store is not None and len(self.vector_store) != items_len:
+            raise ConsistencyError(
+                f"Consistency check failed: vector_store has {len(self.vector_store)} vectors but there are {items_len} items. "
+                f"Refusing to push to Hub to avoid incomplete repository."
+            )
+
         from vicinity.integrations.huggingface import push_to_hub
 
         push_to_hub(

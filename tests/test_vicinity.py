@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 
 import numpy as np
 import pytest
 from orjson import JSONEncodeError
 
-from vicinity import Vicinity
-from vicinity.datatypes import Backend
+from vicinity import ConsistencyError, Vicinity
+from vicinity.backends.bm25 import BM25Backend
+from vicinity.datatypes import Backend, HybridResultItem
 
 BackendType = tuple[Backend, str]
 
@@ -333,3 +336,169 @@ def test_vicinity_evaluate(vicinity_instance: Vicinity, vectors: np.ndarray) -> 
     vicinity_instance.backend.arguments.metric = "manhattan"
     with pytest.raises(ValueError):
         vicinity_instance.evaluate(vectors, query_vectors)
+
+
+def test_query_hybrid_dense_only(vicinity_with_basic_backend_and_store: Vicinity, query_vector: np.ndarray) -> None:
+    """Test query_hybrid with only dense vectors (no sparse results)."""
+    results = vicinity_with_basic_backend_and_store.query_hybrid(vectors=query_vector, k=5)
+    assert len(results) == 1
+    assert len(results[0]) == 5
+    for item in results[0]:
+        assert isinstance(item, HybridResultItem)
+        assert item.dense_score is not None
+        assert item.sparse_score is None
+        assert item.score == item.dense_score
+
+
+def test_query_hybrid_sparse_only(vicinity_with_basic_backend_and_store: Vicinity) -> None:
+    """Test query_hybrid with only sparse results (no dense vectors)."""
+    sparse_results = [[("item1", 0.9), ("item2", 0.5)]]
+    results = vicinity_with_basic_backend_and_store.query_hybrid(sparse_results=sparse_results, k=10)
+    assert len(results) == 1
+    assert len(results[0]) == 2
+    for item in results[0]:
+        assert item.dense_score is None
+        assert item.sparse_score is not None
+        assert item.score == item.sparse_score
+
+
+def test_query_hybrid_both(query_vector: np.ndarray) -> None:
+    """Test query_hybrid with both dense and sparse results."""
+    items = [f"item{i}" for i in range(50)]
+    vectors = np.random.default_rng(42).random((50, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC, store_vectors=True)
+    sparse_results = [[("item1", 0.8), ("item3", 0.3)]]
+    results = vicinity.query_hybrid(
+        vectors=query_vector, sparse_results=sparse_results, dense_weight=0.7, sparse_weight=0.3, k=5
+    )
+    assert len(results) == 1
+    for item in results[0]:
+        assert isinstance(item, HybridResultItem)
+
+
+def test_query_hybrid_neither(vicinity_with_basic_backend_and_store: Vicinity) -> None:
+    """Test query_hybrid raises ValueError when neither vectors nor sparse_results are provided."""
+    with pytest.raises(ValueError, match="At least one"):
+        vicinity_with_basic_backend_and_store.query_hybrid()
+
+
+def test_bm25_backend_from_vectors() -> None:
+    """Test BM25Backend creation from TF vectors."""
+    rng = np.random.default_rng(42)
+    tf_vectors = rng.integers(0, 5, size=(100, 20)).astype(np.float64)
+    items = [f"doc{i}" for i in range(100)]
+    backend = BM25Backend.from_vectors(tf_vectors)
+    assert len(backend) == 100
+    assert backend.dim == 20
+    assert backend.backend_type == Backend.BM25
+
+    vicinity = Vicinity(items, backend)
+    query = rng.integers(0, 3, size=(1, 20)).astype(np.float64)
+    results = vicinity.query(query, k=5)
+    assert len(results) == 1
+    assert len(results[0]) == 5
+
+
+def test_bm25_backend_from_inverted_index() -> None:
+    """Test BM25Backend creation from inverted index."""
+    inverted_index = {
+        "apple": [0, 2, 4],
+        "banana": [1, 3],
+        "cherry": [0, 1, 4],
+    }
+    doc_ids = ["doc0", "doc1", "doc2", "doc3", "doc4"]
+    backend = BM25Backend.from_inverted_index(inverted_index, doc_ids)
+    assert len(backend) == 5
+    assert backend.backend_type == Backend.BM25
+
+    vicinity = Vicinity(doc_ids, backend)
+    vocab = sorted(inverted_index.keys())
+    term_to_idx = {t: i for i, t in enumerate(vocab)}
+    query_tf = np.zeros((1, len(vocab)), dtype=np.float64)
+    query_tf[0, term_to_idx["apple"]] = 1.0
+    query_tf[0, term_to_idx["cherry"]] = 1.0
+    results = vicinity.query(query_tf, k=3)
+    assert len(results) == 1
+    assert len(results[0]) == 3
+
+
+def test_bm25_backend_save_load(tmp_path: Path) -> None:
+    """Test BM25Backend save and load."""
+    rng = np.random.default_rng(42)
+    tf_vectors = rng.integers(0, 5, size=(50, 10)).astype(np.float64)
+    items = [f"doc{i}" for i in range(50)]
+    backend = BM25Backend.from_vectors(tf_vectors)
+    vicinity = Vicinity(items, backend)
+
+    save_path = tmp_path / "bm25_data"
+    vicinity.save(save_path)
+
+    loaded = Vicinity.load(save_path)
+    assert len(loaded) == 50
+    assert loaded.backend.backend_type == Backend.BM25
+
+    query = rng.integers(0, 3, size=(1, 10)).astype(np.float64)
+    orig_results = vicinity.query(query, k=5)
+    loaded_results = loaded.query(query, k=5)
+    assert len(orig_results[0]) == len(loaded_results[0])
+
+
+def test_bm25_backend_insert_delete() -> None:
+    """Test BM25Backend insert and delete."""
+    rng = np.random.default_rng(42)
+    tf_vectors = rng.integers(0, 5, size=(50, 10)).astype(np.float64)
+    items = [f"doc{i}" for i in range(50)]
+    backend = BM25Backend.from_vectors(tf_vectors)
+    vicinity = Vicinity(items, backend)
+
+    new_tf = rng.integers(0, 5, size=(1, 10)).astype(np.float64)
+    vicinity.insert(["doc_new"], new_tf)
+    assert len(vicinity) == 51
+
+    vicinity.delete(["doc0"])
+    assert len(vicinity) == 50
+    assert "doc0" not in vicinity.items
+
+
+def test_bm25_evaluate() -> None:
+    """Test evaluate with BM25 backend."""
+    rng = np.random.default_rng(42)
+    tf_vectors = rng.integers(0, 5, size=(100, 20)).astype(np.float64)
+    items = [f"doc{i}" for i in range(100)]
+    vicinity = Vicinity.from_vectors_and_items(tf_vectors, items, backend_type=Backend.BM25)
+    query_vectors = tf_vectors[:5]
+    qps, recall = vicinity.evaluate(tf_vectors, query_vectors, k=10)
+    assert qps > 0
+    assert 0 <= recall <= 1
+
+
+def test_load_metric_fallback(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Test that loading a file without metric field falls back to COSINE with a log warning."""
+    items = [f"item{i}" for i in range(50)]
+    vectors = np.random.default_rng(42).random((50, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC)
+    save_path = tmp_path / "vicinity_fallback"
+    vicinity.save(save_path)
+
+    args_path = save_path / "arguments.json"
+    with open(args_path) as f:
+        args_data = json.load(f)
+    del args_data["metric"]
+    with open(args_path, "w") as f:
+        json.dump(args_data, f)
+
+    with caplog.at_level(logging.WARNING):
+        loaded = Vicinity.load(save_path)
+    assert loaded.metric.value == "cosine"
+    assert any("metric field missing" in rec.message for rec in caplog.records)
+
+
+def test_consistency_error_on_push(tmp_path: Path) -> None:
+    """Test that push_to_hub raises ConsistencyError when vector/item counts mismatch."""
+    items = [f"item{i}" for i in range(50)]
+    vectors = np.random.default_rng(42).random((50, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC, store_vectors=True)
+
+    vicinity.items.append("extra_item")
+    with pytest.raises(ConsistencyError, match="Consistency check failed"):
+        vicinity.push_to_hub("test/repo")
