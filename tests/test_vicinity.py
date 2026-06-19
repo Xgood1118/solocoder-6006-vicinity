@@ -347,7 +347,7 @@ def test_query_hybrid_dense_only(vicinity_with_basic_backend_and_store: Vicinity
         assert isinstance(item, HybridResultItem)
         assert item.dense_score is not None
         assert item.sparse_score is None
-        assert item.score == item.dense_score
+        assert abs(item.score - (1.0 - item.dense_score)) < 1e-9
 
 
 def test_query_hybrid_sparse_only(vicinity_with_basic_backend_and_store: Vicinity) -> None:
@@ -502,3 +502,80 @@ def test_consistency_error_on_push(tmp_path: Path) -> None:
     vicinity.items.append("extra_item")
     with pytest.raises(ConsistencyError, match="Consistency check failed"):
         vicinity.push_to_hub("test/repo")
+
+
+def test_delete_duplicate_items() -> None:
+    """Test that deleting a value present multiple times in items removes all matching indices."""
+    items = ["a", "b", "a", "c", "a"]
+    vectors = np.random.default_rng(42).random((5, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC)
+
+    vicinity.delete(["a", "a"])
+    assert len(vicinity) == 3
+    assert vicinity.items == ["b", "c", "a"]
+    assert len(vicinity.backend) == 3
+
+    results = vicinity.query(vectors[1], k=3)
+    returned_items = [item for item, _ in results[0]]
+    assert "a" in returned_items
+    assert "b" in returned_items
+    assert "c" in returned_items
+
+
+def test_delete_all_duplicates_of_same_value() -> None:
+    """Test that deleting all occurrences of a duplicate item works correctly."""
+    items = ["x", "x", "x"]
+    vectors = np.random.default_rng(42).random((3, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC)
+
+    vicinity.delete(["x", "x", "x"])
+    assert len(vicinity) == 0
+    assert vicinity.items == []
+
+
+def test_vector_store_length_mismatch() -> None:
+    """Test that Vicinity.__init__ raises ValueError when vector_store length differs from items."""
+    items = [f"item{i}" for i in range(5)]
+    vectors = np.random.default_rng(42).random((5, 8))
+    wrong_vectors = np.random.default_rng(42).random((3, 8))
+    backend = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC).backend
+
+    from vicinity.backends.basic import BasicVectorStore
+
+    bad_store = BasicVectorStore(vectors=wrong_vectors)
+    with pytest.raises(ValueError, match="vector store and list of items are not the same length"):
+        Vicinity(items, backend, vector_store=bad_store)
+
+
+def test_hybrid_scoring_direction() -> None:
+    """Test that hybrid scoring ranks items correctly: higher combined score = better rank."""
+    items = [f"doc{i}" for i in range(10)]
+    vectors = np.random.default_rng(42).random((10, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC, store_vectors=True)
+
+    sparse_results = [[("doc0", 10.0), ("doc5", 0.1)]]
+    results = vicinity.query_hybrid(
+        vectors=vectors[0], sparse_results=sparse_results, dense_weight=1.0, sparse_weight=1.0, k=10
+    )
+    assert len(results) == 1
+
+    doc0_result = next(r for r in results[0] if r.item == "doc0")
+    doc5_result = next(r for r in results[0] if r.item == "doc5")
+    assert doc0_result.sparse_score == 10.0
+    assert doc5_result.sparse_score == 0.1
+    assert doc0_result.score > doc5_result.score
+
+
+def test_hybrid_dense_only_score_is_similarity() -> None:
+    """Test that dense-only hybrid results have score = 1 - distance (higher is better)."""
+    items = [f"item{i}" for i in range(10)]
+    vectors = np.random.default_rng(42).random((10, 8))
+    vicinity = Vicinity.from_vectors_and_items(vectors, items, backend_type=Backend.BASIC, store_vectors=True)
+
+    results = vicinity.query_hybrid(vectors=vectors[0], k=3)
+    assert len(results) == 1
+    first = results[0][0]
+    assert first.dense_score is not None
+    assert first.sparse_score is None
+    assert abs(first.score - (1.0 - first.dense_score)) < 1e-9
+    assert first.score > 0

@@ -54,6 +54,10 @@ class Vicinity(Generic[T]):
             raise ValueError(
                 f"Your vector space and list of items are not the same length: {len(backend)} != {len(items)}"
             )
+        if vector_store is not None and len(vector_store) != len(items):
+            raise ValueError(
+                f"Your vector store and list of items are not the same length: {len(vector_store)} != {len(items)}"
+            )
         self.items: list[T] = list(items)
         self.backend: AbstractBackend = backend
         self.metadata = metadata or {}
@@ -178,15 +182,15 @@ class Vicinity(Generic[T]):
     ) -> list[HybridResultItem]:
         """Merge a single dense and sparse result row with weighted scoring and deduplication."""
         merged: dict[T, tuple[float, float | None, float | None]] = {}
-        for item, score in dense_row:
-            merged[item] = (dense_weight * score, score, None)
+        for item, dist in dense_row:
+            merged[item] = (dense_weight * (1.0 - dist), dist, None)
         for item, score in sparse_row:
             if item in merged:
                 prev_combined, prev_dense, _ = merged[item]
                 merged[item] = (prev_combined + sparse_weight * score, prev_dense, score)
             else:
                 merged[item] = (sparse_weight * score, None, score)
-        ranked = sorted(merged.items(), key=lambda x: x[1][0])[:k]
+        ranked = sorted(merged.items(), key=lambda x: x[1][0], reverse=True)[:k]
         return [
             HybridResultItem(item=item, score=combined, dense_score=ds, sparse_score=ss)
             for item, (combined, ds, ss) in ranked
@@ -232,7 +236,7 @@ class Vicinity(Generic[T]):
 
         if sparse_results is None and dense_results is not None:
             return [
-                [HybridResultItem(item=item, score=score, dense_score=score, sparse_score=None) for item, score in row]
+                [HybridResultItem(item=item, score=1.0 - dist, dense_score=dist, sparse_score=None) for item, dist in row]
                 for row in dense_results
             ]
 
@@ -351,11 +355,9 @@ class Vicinity(Generic[T]):
         tokens_to_find = list(tokens)
         curr_indices = []
         for idx, elem in enumerate(self.items):
-            matching_tokens = [t for t in tokens_to_find if t == elem]
-            if matching_tokens:
+            if elem in tokens_to_find:
                 curr_indices.append(idx)
-                for t in matching_tokens:
-                    tokens_to_find.remove(t)
+                tokens_to_find.remove(elem)
 
         if tokens_to_find:
             raise ValueError(f"Tokens {tokens_to_find} were not in the vector space.")
